@@ -1,0 +1,448 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  PostgreSQL GFS (Grandfather-Father-Son) backup system. ECS Fargate runs
+  pg_dump against an RDS read replica on a daily EventBridge schedule, uploads
+  to S3 with daily/weekly/monthly prefixes. S3 lifecycle rules handle retention
+  and Glacier transitions. Uses default VPC public subnets with AssignPublicIp
+  enabled. Requires pre-existing: RDS read replica, SSM SecureString parameter
+  with DB password, and an ECR image containing pg_dump + awscli.
+
+# -----------------------------------------------------------------------------
+# Parameters
+# -----------------------------------------------------------------------------
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: myproject
+    Description: Project name used for resource naming and tagging.
+    AllowedPattern: '[a-z0-9\-]+'
+    ConstraintDescription: Lowercase alphanumeric characters and hyphens only.
+
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment.
+
+  DbHost:
+    Type: String
+    Description: RDS read replica endpoint (e.g. mydb-replica.xxxx.us-east-1.rds.amazonaws.com).
+
+  DbName:
+    Type: String
+    Description: PostgreSQL database name to back up.
+
+  DbUser:
+    Type: String
+    Default: postgres
+    Description: PostgreSQL username.
+
+  DbPasswordSsmParam:
+    Type: String
+    Description: >-
+      Name (not ARN) of an existing SSM Parameter Store SecureString parameter
+      containing the database password. Example: /myproject/prod/db-password
+
+  S3BucketName:
+    Type: String
+    Description: Globally unique S3 bucket name for backups.
+    AllowedPattern: '[a-z0-9\.\-]+'
+    ConstraintDescription: Must be a valid S3 bucket name.
+
+  EcrImageUri:
+    Type: String
+    Description: >-
+      Full ECR image URI including tag. The image must contain pg_dump and the
+      AWS CLI. Example: 123456789012.dkr.ecr.us-east-1.amazonaws.com/pg-backup:latest
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Default VPC ID where the RDS replica runs.
+
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Default VPC subnet IDs for ECS Fargate tasks (comma-separated). These are
+      the public subnets from your default VPC. The task will be assigned a
+      temporary public IP for ECR image pull.
+
+  RdsSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: >-
+      Security group attached to the RDS read replica. The template will add an
+      inbound rule allowing TCP 5432 from the ECS backup security group.
+
+  BackupSchedule:
+    Type: String
+    Default: 'cron(0 2 * * ? *)'
+    Description: >-
+      EventBridge schedule expression for the backup job.
+      Default: daily at 02:00 UTC.
+
+# -----------------------------------------------------------------------------
+# Resources
+# -----------------------------------------------------------------------------
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # S3 Backup Bucket with GFS Lifecycle Rules
+  # ---------------------------------------------------------------------------
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref S3BucketName
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          # Son — daily backups expire after 14 days
+          - Id: DailyRetention
+            Prefix: daily/
+            Status: Enabled
+            ExpirationInDays: 14
+
+          # Father — weekly backups to Glacier after 30 days, expire after 90
+          - Id: WeeklyRetention
+            Prefix: weekly/
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 30
+                StorageClass: GLACIER
+            ExpirationInDays: 90
+
+          # Grandfather — monthly backups to Glacier after 30 days, expire after 730 (2 years)
+          - Id: MonthlyRetention
+            Prefix: monthly/
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 30
+                StorageClass: GLACIER
+            ExpirationInDays: 730
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # CloudWatch Log Group
+  # ---------------------------------------------------------------------------
+  BackupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${ProjectName}-${Environment}-pg-backup
+      RetentionInDays: 30
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # ECS Cluster
+  # ---------------------------------------------------------------------------
+  BackupCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub ${ProjectName}-${Environment}-backup
+      CapacityProviders:
+        - FARGATE
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # Security Group — ECS Backup Task
+  # ---------------------------------------------------------------------------
+  BackupTaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${ProjectName}-${Environment}-pg-backup-ecs
+      GroupDescription: !Sub Security group for ${ProjectName} PostgreSQL backup ECS tasks
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        # Allow outbound HTTPS (443) for ECR image pull, S3 upload, SSM, CloudWatch
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS outbound for ECR, S3, SSM, CloudWatch
+        # Allow outbound PostgreSQL (5432) to RDS
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 0.0.0.0/0
+          Description: PostgreSQL outbound to RDS replica
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-${Environment}-pg-backup-ecs
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # Inbound rule on RDS Security Group — allow 5432 from ECS backup task
+  # ---------------------------------------------------------------------------
+  RdsIngressFromBackupTask:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RdsSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !GetAtt BackupTaskSecurityGroup.GroupId
+      Description: !Sub Allow PostgreSQL from ${ProjectName} backup ECS task
+
+  # ---------------------------------------------------------------------------
+  # IAM — ECS Task Execution Role (ECR pull, logs, SSM secret access)
+  # ---------------------------------------------------------------------------
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-${Environment}-pg-backup-exec
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SsmParameterAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${DbPasswordSsmParam}
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # IAM — ECS Task Role (S3 upload only)
+  # ---------------------------------------------------------------------------
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-${Environment}-pg-backup-task
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3BackupUpload
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource:
+                  - !Sub arn:aws:s3:::${S3BucketName}/*
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # ECS Task Definition
+  # ---------------------------------------------------------------------------
+  BackupTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${ProjectName}-${Environment}-pg-backup
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: '512'
+      Memory: '1024'
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: pg-backup
+          Image: !Ref EcrImageUri
+          Essential: true
+          Environment:
+            - Name: PGHOST
+              Value: !Ref DbHost
+            - Name: PGDATABASE
+              Value: !Ref DbName
+            - Name: PGUSER
+              Value: !Ref DbUser
+            - Name: S3_BUCKET
+              Value: !Ref S3BucketName
+          Secrets:
+            - Name: PGPASSWORD
+              ValueFrom: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${DbPasswordSsmParam}
+          Command:
+            - /bin/sh
+            - -c
+            - |
+              set -euo pipefail
+              TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+              FILENAME="${PGDATABASE}-${TIMESTAMP}.dump"
+              echo "Starting backup of ${PGDATABASE} from ${PGHOST} at ${TIMESTAMP}"
+              pg_dump -Fc -Z6 --no-owner --no-acl -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" -f "/tmp/${FILENAME}"
+              echo "Backup complete. Uploading to s3://${S3_BUCKET}/ ..."
+              aws s3 cp "/tmp/${FILENAME}" "s3://${S3_BUCKET}/daily/${FILENAME}"
+              aws s3 cp "/tmp/${FILENAME}" "s3://${S3_BUCKET}/weekly/${FILENAME}"
+              aws s3 cp "/tmp/${FILENAME}" "s3://${S3_BUCKET}/monthly/${FILENAME}"
+              rm -f "/tmp/${FILENAME}"
+              echo "Backup uploaded to daily/, weekly/, monthly/ prefixes. Done."
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref BackupLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: pg-backup
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # IAM — EventBridge Role (run ECS tasks)
+  # ---------------------------------------------------------------------------
+  EventBridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-${Environment}-pg-backup-events
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RunEcsTask
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecs:RunTask
+                Resource:
+                  - !Ref BackupTaskDefinition
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt BackupCluster.Arn
+              - Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource:
+                  - !GetAtt TaskExecutionRole.Arn
+                  - !GetAtt TaskRole.Arn
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # ---------------------------------------------------------------------------
+  # EventBridge Scheduled Rule
+  # ---------------------------------------------------------------------------
+  BackupScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${ProjectName}-${Environment}-pg-backup-schedule
+      Description: !Sub Daily PostgreSQL GFS backup for ${ProjectName} (${Environment})
+      ScheduleExpression: !Ref BackupSchedule
+      State: ENABLED
+      Targets:
+        - Id: pg-backup-task
+          Arn: !GetAtt BackupCluster.Arn
+          RoleArn: !GetAtt EventBridgeRole.Arn
+          EcsParameters:
+            TaskDefinitionArn: !Ref BackupTaskDefinition
+            TaskCount: 1
+            LaunchType: FARGATE
+            PlatformVersion: LATEST
+            NetworkConfiguration:
+              AwsVpcConfiguration:
+                AssignPublicIp: ENABLED
+                SecurityGroups:
+                  - !GetAtt BackupTaskSecurityGroup.GroupId
+                Subnets: !Ref SubnetIds
+
+# -----------------------------------------------------------------------------
+# Outputs
+# -----------------------------------------------------------------------------
+Outputs:
+
+  BackupBucketName:
+    Description: S3 bucket storing PostgreSQL backups.
+    Value: !Ref BackupBucket
+
+  BackupBucketArn:
+    Description: ARN of the backup S3 bucket.
+    Value: !GetAtt BackupBucket.Arn
+
+  EcsClusterArn:
+    Description: ARN of the ECS cluster running backup tasks.
+    Value: !GetAtt BackupCluster.Arn
+
+  TaskDefinitionArn:
+    Description: ARN of the backup ECS task definition.
+    Value: !Ref BackupTaskDefinition
+
+  BackupSecurityGroupId:
+    Description: Security group ID for the ECS backup task.
+    Value: !GetAtt BackupTaskSecurityGroup.GroupId
+
+  EventBridgeRuleArn:
+    Description: ARN of the EventBridge scheduled rule.
+    Value: !GetAtt BackupScheduleRule.Arn
+
+  LogGroupName:
+    Description: CloudWatch Log Group for backup task logs.
+    Value: !Ref BackupLogGroup
